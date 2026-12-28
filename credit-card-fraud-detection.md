@@ -1,5 +1,6 @@
 # Credit Card Fraud Detection
-In this post, I’ll go over a credit card fraud detection dataset and implement models to detect fraud. I’ll start off with exploratory analysis, implement some ML baselines and enhance with LLM features. Finally, I’ll compare accuracy using both methods.
+
+In this post, I’ll go over a credit card fraud detection dataset and implement models to detect fraud. I’ll start off with exploratory analysis, implement some ML baselines and then try to beat them with neural networks. Finally, I’ll compare all the models on a held-out test set.
 
 ## Exploratory Data Analysis
 
@@ -13,7 +14,7 @@ First, we need some info on the actual dataset itself. From the [official](https
 
 We can start by loading the dataset in python and doing some basic shape checks
 
-```
+```text
 ((284807, 31),
  Time      float64
  V1        float64
@@ -29,100 +30,137 @@ We can start by loading the dataset in python and doing some basic shape checks
 You can see there are no labelled features, but rather a series of $V_i$  — a result of [principal component analysis](https://en.wikipedia.org/wiki/Principal_component_analysis) to transform the original dataset into a linear combination of the original variables. This is usually done to mask PII (such as customer IDs or transaction location). This is privacy-compliant as we cannot reverse engineer the components to get to the raw data. While there is some loss of domain-specific information that will impact model quality, we still have meaningful numerical signals to play with.
 
 Let’s validate the class imbalance.
+
 ### Validate class imbalance
 
- ```
+```text
  Class
 Non-fraud    284315
 Fraud           492
 Name: count, dtype: int64
-​
+
 Fraud ratio: 0.1727%
 ```
+
 Only 0.17% of transactions are fraudulent, making the dataset **extremely imbalanced**.
 
 Next let’s analyze the features that _haven’t_ been PCA’d (`Amount` and `Time`).
+
 ### Exploring `Amount`
+
  `Amount` is the transaction amount. A quick plot shows that `Amount` is highly skewed.
- ![](results/eda/amount_distribution.png)
+
+![Histogram of transaction amounts: almost all are near zero, with a tail reaching past 25,000.](results/eda/amount_distribution.png)
 
 We can validate the skewness of the sample by calculating the Fisher-Pearson coefficient of [skewness](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.skew.html) $G_1$.
-```
+
+```text
 Raw Amount skew: 16.97763503663313
 ```
+
 This is pretty high, considering that $G_1$ should be close to 0 for a perfectly normal distribution. This non-normality can hurt us in statistical tests or modeling so it's best if we normalize the data. We can do this by log-transforming the dataset to reduce skew. Log-transformation translates multiplicative effects to additive effects, making the result suitable for models that assume linearity of data. Log-transformation simply takes the $\log(x)$ of each value $x$. Since `Amount` can be close to 0, it's safer to do $\log(1+x)$.
-![](results/eda/log_amount__distribution.png)
+
+![Histogram of log-transformed amounts, spread between 0 and 8.](results/eda/log_amount__distribution.png)
 
 This looks much more symmetrical. We can validate the effects on skew as well.
-```
+
+```text
 Log-transformed Amount skew: 0.16270207082889332
 ```
+
 The log-transformed field has skew closer to normality, as evidenced by $G_1\approx0.16$.
 
 A side-by-side comparison is also helpful here to see the scale in improvement.
 
-![](results/eda/raw_amount__skew_16_98.png)
+![Side-by-side histograms: raw amount with skew 16.98 and log amount with skew 0.16.](results/eda/raw_amount__skew_16_98.png)
+
 ### Exploring `Time`
+
 `Time` is the time elapsed since the first transaction (in seconds). We can do a quick visual check of the first 1000 samples (since this is too large of a dataset to plot).
 
-![](results/eda/amount_vs_time.png)
+![Line plots of amount and log amount against seconds since the first transaction.](results/eda/amount_vs_time.png)
+
 "Time since the first transaction" isn't a helpful real-world signal so we need to convert this into something more practical. The actual time is likely a better predictor of fraud occurrence. Note that the dataset doesn't actually tell you what time `0` actually is, so it's better to convert this into a cyclical signal (like minutes of the day). For posterity, we can assume that `0` is exactly midnight and so `60` will be 01:00 AM. The actual anchor time doesn't really matter – we just want a practical transformation to predict things like "fraud peaks at 2:03 AM".
+
 ```python
 df['MinuteOfDay'] = ((df['Time'] % (24*3600)) / 60).astype(int)
 ```
+
 Let's redo the plot to get a better visual sense of the transformation.
 
-![](results/eda/amount_vs_minuteofday.png)
+![Line plots of amount and log amount against minute of the day; log amount is steadier after about minute 500.](results/eda/amount_vs_minuteofday.png)
+
 ### Class Separation
+
 Now that we've normalized our features, we can start visually inspecting them to see if there are any interesting class separations. It's easiest to start with some fraud vs non-fraud overlays. We overlay fraud vs non-fraud kernel density plots to look for class separation.
 
 I won't show every plot here, but let's see `AmountLog` for starters.
-![](results/eda/kde__amountlog_by_class.png)
+
+![Density of log amount by class: fraud has two peaks, near 0.7 and 5, overlapping non-fraud.](results/eda/kde__amountlog_by_class.png)
+
 Fraud transactions seem to cluster at low transaction amounts (0) and then at higher transaction amounts (~5). This could explain two types of fraudulent transactions: small test amounts and larger amounts that do real damage. However, there's no clear distinction in distribution compared to non-fraud transactions, so `Amount` isn't sufficient to parse out interesting classes.
 
 Let's look at some more examples.
 - V15 shows an almost perfect overlap meaning it's not useful in isolation.
-![](results/eda/kde__v15_by_class.png)
-- V11 and V14 show distinct separation. If V11 > 1 or V14 < 5, there's a strong chance the transaction is fraudulent.
-![](results/eda/kde__v11_by_class.png)
-![](results/eda/kde__v14_by_class.png)
+
+![Density of V15 by class: the fraud and non-fraud curves almost coincide.](results/eda/kde__v15_by_class.png)
+
+- V11 and V14 show distinct separation. If V11 > 4 or V14 < -5, there's a strong chance the transaction is fraudulent.
+
+![Density of V11 by class: non-fraud is centered near 0 and fraud near 3.5.](results/eda/kde__v11_by_class.png)
+
+![Density of V14 by class: non-fraud peaks sharply at 0 while fraud spreads around -6.](results/eda/kde__v14_by_class.png)
+
 #### AUPRC
+
 While a visual indicator like this is helpful, it's impractical to inspect every feature. That's exactly where we can use MLG's (the dataset owner's) recommendation Area Under the Precision-Recall Curve (AUPRC) [^1] to check for each feature's discriminatory power.
 
 Let's calculate and plot the average precision score.
 
-![](results/eda/average_precision_recall_by_feature.png)
+![Bar chart of average precision by feature: V11 is highest at about 0.5 and V14 is near zero.](results/eda/average_precision_recall_by_feature.png)
+
 V15 has a very low score while V11 has a high score, validating our visual assessment. But V14 seems to defy our expectation! The high discriminatory power we saw in the plot isn't reflected in the precision. This is because of the way AUPRC is defined - it assumes that that the higher value of the feature represents higher probability that the transaction is a fraud. But in V14, we see that the mean of the fraud values is actually lower than the mean of the non-fraud values, which is tripping up the AUPRC function.
 
 We can reverse this by setting such features as negative (where mean of the fraud features is less than the mean of the non-fraud features). Here's a small modification of the plot above.
-![](results/eda/average_precision_recall_by_feature__sign_corrected.png)
+
+![Bar chart of sign-corrected average precision by feature: V14 and V17 lead at about 0.62.](results/eda/average_precision_recall_by_feature__sign_corrected.png)
+
 This aligns with what we saw in the KDE plots.
 
 Let's interpret these scores. The fraud rate in the dataset is 0.172% so a random classifier will predict fraud with 0.172% accuracy. Showing this on the chart above is hard because the baseline is so small, so lets log-scale everything to visualize better.
-![](results/eda/average_precision_recall_by_feature__sign_corrected__log_scaled.png)
+
+![The same sign-corrected chart on a log scale, with every feature above the 0.0017 baseline.](results/eda/average_precision_recall_by_feature__sign_corrected__log_scaled.png)
+
 All the features have a higher precision score than the baseline, so *individually*, they are better than random chance in predicting fraud. The best feature (V14) has a score of 0.617, which is 360x better than random chance in precisely detecting fraud.
+
 ### Summary
+
 The dataset was heavily imbalanced with only 0.17% of transactions being marked as fraud. We normalized the data by log-transforming the amount and transforming the “time since first transaction” to a more real-world signal (minute of the day) to take advantage of the temporal nature of frauds. We further analyzed class separation by first inspecting visually to gain a sense of the features using kernel density estimates, and then calculating the AUPRC (area under the precision-recall curve). We further sign-corrected features to align with our visual inspection and determined isolated features, ranking them by their precision score in finding fraud. The best feature is 360x more precise than random chance in predicting fraud.
 
 But, we can do better.
-# Classic Machine Learning Baselines
+
+## Classic Machine Learning Baselines
 
 We'll use some classic ML models to predict fraud. First we'll load the cleaned up dataset and set a seed for repeatability.
 
-## Create training/validation/training datasets
+### Create training/validation/training datasets
+
 Before we can start applying ML models, we need to split the data into training, validation and test datasets. The training and validation data will be used to train and improve our model while the test dataset is a "blind" dataset that our model has never seen (we'll use this to actually test the final model). A good rule-of-thumb i like to use is 80/10/10 split to generate the datasets.
 
 Let's check the distribution of fraud.
-```
+
+```text
 Train: 227845 samples, 0.173% fraud
 Validation: 28481 samples, 0.151% fraud
 Test: 28481 samples, 0.193% fraud
 Shapes: X_train=(227845, 30), X_validation=(28481, 30), X_test=(28481, 30)
 ```
-### Stratified sampling
+
+#### Stratified sampling
+
 We know that the occurrence of fraud is 0.17%, but look at the results above -- the validation and test sets aren't representative of the actual data at all (with fraud rates too high or too low). This is because the dataset is heavily imbalanced, so random sampling may cause us to miss frauds in any dataset. So we need to do [stratified sampling](https://en.wikipedia.org/wiki/Stratified_sampling) (which is just sampling from each subpopulation).
 
-```
+```text
 Train: 227845 samples, 0.173% fraud
 Validation: 28481 samples, 0.172% fraud
 Test: 28481 samples, 0.172% fraud
@@ -130,19 +168,22 @@ Shapes: X_train=(227845, 30), X_validation=(28481, 30), X_test=(28481, 30)
 ```
 
 This looks much better. All the splits are representative of the actual dataset.
-## Logistic Regression
+
+### Logistic Regression
+
 Let's start with fitting a simple logistic regression model. Logistic regression models the probability of an outcome (in this case, fraud) as a linear combination of independent variables. The term "linear" is pretty important here as logistic regression assumes that the variables and the prediction target have a linear relationship in the first place.
 
 Since we're not working on implementing models from scratch, we can using scikit-learn's robust implementation of logistic regression to train our model. The [user guide](https://scikit-learn.org/stable/modules/linear_model.html#logistic-regression) is a great starting point on how to leverage logistic regression for our usecase.
-### Mathematical intuition
+
+#### Mathematical intuition
 
 Mathematically, we're trying to find the probability our class $y=1$ for a given data point $i$, given feature $X$ i.e. $P(y_i=1|X_i)$. In our case, X is actually a feature *vector* because we have several features. We focus on the "binary case" since our prediction is a single true/false class (fraud or not fraud). Logistic regression defines the probability as
 
 $$
-P(y_i=1|X_i) = \frac{1}{1+\exp(X_iw^\intercal-w_0)} = \hat{p}_i
+P(y_i=1|X_i) = \frac{1}{1+\exp(-(X_iw^\intercal+w_0))} = \hat{p}_i
 $$
 
-where $X_i$ is the feature vector ($X_i = [V_1, V_2, V_3...]$) and  is the corresponding weight vector.  Our model will find these weights by minimizing the log-loss function
+where $X_i$ is the feature vector ($X_i = [V_1, V_2, V_3...]$) and $w$ is the corresponding weight vector.  Our model will find these weights by minimizing the log-loss function
 
 $$
 \underset{w}min \underbrace{\frac{1}{S}\sum_{i=1}^{n} s_i\left[-y_i \log(\hat{p}_i) - (1 - y_i)\log(1 - \hat{p}_i) \right]}_{\text{log-loss}} + \underbrace{\frac{r(w)}{SC}}_{\text{penalty term}}
@@ -155,8 +196,11 @@ Speaking of the penalty term $r(w)$, it exists to prevent our model from overfit
 We have a few choices for the penalty ($\ell_1$ vs $\ell_2$). We'll stick with the default $\ell_2$ as it works better for dense feature spaces.
 
 We also have to choose a solver. We'll stick with the default `lbfgs`. We can always experiment with combinations to check which works best.
-### Implementation
+
+#### Implementation
+
 We can create the solver by doing...
+
 ```python
 # define logistic regression
 log_reg = LogisticRegression(
@@ -167,24 +211,35 @@ log_reg = LogisticRegression(
     random_state = SEED
 )
 ```
+
 ...and predict the probability of fraud on the validation dataset.
+
 ```python
 y_val_probabilities = log_reg.predict_proba(X_validation)
 ```
-`y_val_probabilities` is a $N \times 2$ vector, showing probability of non-fraud ($P(y=0|X)$) and fraud $P(y=1|X$). We need the latter. Let's get the average precision score, similar to how we did in the EDA section.
 
-```
+`y_val_probabilities` is a $N \times 2$ vector, showing probability of non-fraud ($P(y=0|X)$) and fraud ($P(y=1|X)$). We need the latter. Let's get the average precision score, similar to how we did in the EDA section.
+
+```text
 Average APS score: 0.764
 ```
+
 That's already better than using features in isolation! V14 gave us an APS of 0.617, so logistic regression (which is  a linear combination of all the features) is consistently better at catching legitimate fraudulent transactions.
 
 Let's plot both precision-recall curves to see the difference.
-![](results/ml_baselines/precision_recall_curve___v14_vs_logistic_regression.png)
+
+![Precision-recall curves on the validation set: logistic regression (APS 0.765) and V14 alone (0.663).](results/ml_baselines/precision_recall_curve___v14_vs_logistic_regression.png)
+
 But we can do better.
-## Random Forest
+
+### Random Forest
+
 I love the random forest algorithm - it's the first algo I learnt that models non-linear relationship and remains intuitive to understand. It uses several decision trees to improve accuracy while staving off overfitting. Random forest achieves this by building deep binary decision trees (which can overfit on training data) and then averaging across these trees. In the fraud detection case, each tree will cycle through a series of features to predict the probability of transaction fraud. Finally, we'll "average" across all trees to get the final probability of fraud.
-### Mathematical Intuition
+
+#### Mathematical Intuition
+
 It can be somewhat abstract to visualize a random forest, but we can see one in action. We can train a forest with limited depth (3) to see one of the decision trees.
+
 ```python
 # initialize model
 rf = RandomForestClassifier(
@@ -198,14 +253,16 @@ rf = RandomForestClassifier(
 # train
 rf.fit(X_train, y_train)
 ```
+
 This creates 100 decision trees (`n_estimators`), of which we can visualize one
+
 ```python
 # visualize one tree
 print('Single Decision Tree')
 print(export_text(rf.estimators_[0], feature_names=list(X_train.columns)))
 ```
 
-```
+```text
 Single Decision Tree
 |--- V14 <= -1.81
 |   |--- V11 <= 0.16
@@ -230,12 +287,15 @@ Single Decision Tree
 |   |   |--- V16 >  -0.43
 |   |   |   |--- class: 0.0
 ```
+
 Further, we can also visualize the weighted class counts
+
 ```python
 print('Single Decision Tree Weighted Class Counts')
 print(rf.estimators_[0].tree_.value)
 ```
-```
+
+```text
 Single Decision Tree Weighted Class Counts
 [[[0.50319834 0.49680166)
 
@@ -267,9 +327,13 @@ Single Decision Tree Weighted Class Counts
 
  [[1.         0.        )]
 ```
+
 Random forest averages out the probabilities of all these trees to get a final probability of fraud based on the value of each feature.
-### Implementation
+
+#### Implementation
+
 Now let's implement the actual forest. We'll use 100 trees and make no constraint on the depth.
+
 ```python
 # actual implementation
 rf = RandomForestClassifier(
@@ -283,7 +347,9 @@ rf = RandomForestClassifier(
 # train
 rf.fit(X_train, y_train)
 ```
+
 Next we'll predict fraud using the validation dataset and calculate the average precision score.
+
 ```python
 # predict probabilities
 y_validation_probabilities = rf.predict_proba(X_validation)
@@ -292,15 +358,23 @@ y_validation_probabilities = y_validation_probabilities[:, 1] # probabilities of
 aps_rf = average_precision_score(y_validation, y_validation_probabilities)
 print(f"Average APS score: {aps_rf:.3f}")
 ```
-```
+
+```text
 Average APS score: 0.869
 ```
+
 0.869 is another significant leap from the 0.764 we got from logistic regression. The precision-recall curve helps visualize the improved performance too.
-![](results/ml_baselines/precision_recall_curve___v14_vs_logistic_regression_vs_random_forest.png)
+
+![Precision-recall curves on the validation set: random forest (APS 0.868), logistic regression (0.765) and V14 (0.663).](results/ml_baselines/precision_recall_curve___v14_vs_logistic_regression_vs_random_forest.png)
+
 But we can do better.
-## XGBoost
+
+### XGBoost
+
 We've determined that a model that learns non-linear relationships performs really well compared to linear models. XGBoost is a natural extension of this process. Random forest was a *bagging* model -- each tree was trained on a different subset of the data and we used the "wisdom of the crowd" to obtain the final model. XGBoost is a *boosting* model. It also works off decision trees, but does not train them in parallel. In fact, each tree learns from the *previous* tree to improve itself in a sequence.
-### Implementation
+
+#### Implementation
+
 While `scikit-learn` provides some tree boosting algorithms, it doesn't actually provide XGBoost. Fortunately, there's a good [Python API](https://xgboost.readthedocs.io/en/stable/python/python_api.html) reference which also offers a `scikit-learn` learning interface (we'll need this to optimize for AUPRC). XGBoost has a *lot* of parameters, so let's start off with a simple model using the default parameters. The only changes we've made here are to
 
 - `scale_pos_weight` - to account for the unbalanced dataset
@@ -344,7 +418,7 @@ y_validation_probabilities = y_validation_probabilities[:, 1] # probabilities of
 
 This gives us a pretty good average precision score, an improvement over random forest.
 
-```
+```text
 Average APS score: 0.902
 ```
 
@@ -397,7 +471,7 @@ for lr in tqdm(hyperparameter_space["learning_rate"], desc='lr', position=0, lea
 
 After 20 minutes of training on my M2 MacBook Air, we have a few models tuned. Let's look at the top ten configs.
 
-```
+```text
    learning_rate  max_depth  min_child_weight   val_aps
 0           0.03          5                 4  0.909523
 1           0.03          5                 2  0.907638
@@ -415,7 +489,7 @@ We saw a small increase in APS which means that the parameter tuning has worked 
 
 As an additional step, we want to expand our grid search to regularization parameters to help generalize the model further while controlling for overfitting. Expanding the grid will take far too much time to train the model on my laptop, so we'll implement early stopping rounds. Early stopping can help fix overfitting by stopping the tree building early, but crucially, it'll also allow us to run through individual model fits faster. If we stop the model too fast, we'll underfit and lose precision. A quick loop over our best model in the previous step with some choices for stopping rounds shows that APS plateaus between 70 and 80 early stopping rounds. Increasing stopping rounds from here does not improve the APS meaningfully. Our model with the current parameter selection hits a best APS score at 1116 iterations.
 
-```
+```text
     early_stopping_rounds  best_iteration  num_boosted_rounds   val_aps
 0                      10              23                  34  0.756005
 1                      20              38                  59  0.756922
@@ -489,7 +563,7 @@ for hyperparameters in tqdm(hyperparameters):
 
 we get
 
-```
+```text
    reg_alpha  reg_lambda  gamma   val_aps
 0        0.1         0.5    0.0  0.911228
 1        0.1         2.0    1.0  0.911108
@@ -507,19 +581,26 @@ Finally, we have our "best" model, which has an APS of 0.911.
 
 Visualizing this model's AUPRC compared to previous models shows that XGBoost is more precise at higher recalls when compared to Random Forests.
 
-![](results/ml_baselines/precision_recall_curve___v14_vs_logistic_regression_vs_random_forest_vs_xgboost.png)
+![Precision-recall curves on the validation set: XGBoost (APS 0.911), random forest (0.868), logistic regression (0.765) and V14 (0.663).](results/ml_baselines/precision_recall_curve___v14_vs_logistic_regression_vs_random_forest_vs_xgboost.png)
 
 Further we can also compare our models' APS on the validation set. Every version improves on the APS.
-## Test set evaluation
+
+### Test set evaluation
+
 Finally, we evaluate all our models on the test set to ensure that their performance holds
 
-![](results/ml_baselines/precision_recall_curve___test_set___v14_vs_classic_ml_baselines.png)
-## Summary
-We cleaned up an imbalanced dataset with fraudulent credit card transactions by log-transforming Amount and adding temporal intelligence to Time. We established a baseline average precision score of 0.61 (on the validation set) using the best dataset feature available. Further, we implemented three classic machine learning models - logistic regression learnt a linear relationship and random forest and XGBoost learnt a non-linear relationship. We netted out with an average precision score of 0.864, a significant improvement from the 0.567 exhibited by the V14 feature on the test set. We could've squeezed more out of the XGBoost model by doing a more exhaustive grid search on parameters, but we were limited by technological constraints.
+![Precision-recall curves on the test set: random forest (APS 0.864), XGBoost (0.857), logistic regression (0.668) and V14 (0.567).](results/ml_baselines/precision_recall_curve___test_set___v14_vs_classic_ml_baselines.png)
 
-# Deep Learning
-It's going to be really hard to beat XGBoost on a tabular dataset but we'll attempt to do so anyway. We'll try building a simple feedforward neural network to establish a deep learning baseline and go from there.
-## 1-Layer
+### Summary
+
+We cleaned up an imbalanced dataset with fraudulent credit card transactions by log-transforming Amount and adding temporal intelligence to Time. We established a baseline average precision score of 0.663 (on the validation set) using the best dataset feature available. Further, we implemented three classic machine learning models - logistic regression learnt a linear relationship and random forest and XGBoost learnt a non-linear relationship. We netted out with an average precision score of 0.864, a significant improvement from the 0.567 exhibited by the V14 feature on the test set. We could've squeezed more out of the XGBoost model by doing a more exhaustive grid search on parameters, but we were limited by technological constraints.
+
+## Deep Learning
+
+It's going to be really hard to beat tree-based models on a tabular dataset but we'll attempt to do so anyway. We'll try building a simple feedforward neural network to establish a deep learning baseline and go from there.
+
+### 1-Layer
+
 We'll start a simple feedforward neural network. We have two simple layers: a layer with 32 neurons and an activation function in the form of a rectified linear unit (ReLU). The activation function enhances our neural net by taking it from a simplistic linear model to a non-linear one able to model more complex relationships.
 
 ```mermaid
@@ -569,7 +650,7 @@ plot_loss_curves(
 )
 ```
 
-![](results/deep_learning/mlp_v0_pos_weights_loss_curves.png)
+![MLP v0 loss curves: training loss rises from about 1.2 to 3.5 and validation loss swings widely.](results/deep_learning/mlp_v0_pos_weights_loss_curves.png)
 
 The loss should decline indicating that the model is learning, but it stays constant. The model is not learning at all. Given that our simple NN is just a slight advancement over logistic regression, we'd expect performance similar to logistic regression.
 
@@ -579,7 +660,7 @@ Let's see what happens when we turn off the class imbalance.
 criterion = nn.BCEWithLogitsLoss(pos_weight=None)
 ```
 
-![](results/deep_learning/mlp_v0_1_without_pos_weights_loss_curves.png)
+![MLP v0.1 loss curves: training loss falls and settles near 0.0035, with noisy validation loss around it.](results/deep_learning/mlp_v0_1_without_pos_weights_loss_curves.png)
 
 That's much better! The loss has declined and settled over 50 epochs. This model generated an average precision score of **0.8347** which is better than the model which accounted for class imbalance and logistic regression, but worse than random forest This goes against expectations (that accounting for class weights performs works) but here's some theories:
 
@@ -588,7 +669,8 @@ That's much better! The loss has declined and settled over 50 epochs. This model
 - We're optimizing for binary cross-entropy but evaluating in area under the precision-recall curve. PRC ignores accuracy and does not account for true negatives, so even if our model gets a few "easy" frauds right, it'll get a high score.
 
 Regardless, we have a nice NN baseline now. We'll continue building on top of this and try to beat 0.8347.
-## 2-Layer
+
+### 2-Layer
 
 Let's make the net denser by adding another layer.
 
@@ -601,14 +683,15 @@ graph TD
 
 The loss curves are unexpected! It seems like while training loss is decreasing, validation loss is *increasing*. This hints at our model overfitting on the training data so it performs poorly on the validation set.
 
-![](results/deep_learning/mlp_v1_without_pos_weights_loss_curves.png)
+![MLP v1 loss curves: training loss settles near 0.004 while validation loss spikes and ends near 0.009.](results/deep_learning/mlp_v1_without_pos_weights_loss_curves.png)
 
 Let's start tuning this. Maybe the model is learning too fast, so let's decrease the learning rate from 0.001 to 0.0001.
 
-![](results/deep_learning/mlp_v1_1_without_pos_weights_loss_curves.png)
+![MLP v1.1 loss curves: both losses flatten quickly, with small validation bumps.](results/deep_learning/mlp_v1_1_without_pos_weights_loss_curves.png)
 
 That does look much better! The validation loss is generally declining (at least it's not increasing) but it's still a bit noisy. Let's tune this further to fix the overfitting. I'll add some regularization by introducing a dropout layer.
-### Regularization with dropout
+
+#### Regularization with dropout
 
 ```mermaid
 graph TD
@@ -620,13 +703,14 @@ graph TD
 
 Training this model gives us a better looking curve.
 
-![](results/deep_learning/mlp_v1_2_without_pos_weights_loss_curves.png)
+![MLP v1.2 loss curves: both losses flatten quickly and stay smooth.](results/deep_learning/mlp_v1_2_without_pos_weights_loss_curves.png)
 
 The validation loss looks less noisy here, meaning we're doing better on overfitting. This model generates an average precision score of **0.8845** which improves on our baseline MLP.
 
 We're pretty close to XGBoost's score of 0.9112 (a gap of 0.02). We've tried deepening the model, let's also try widening it.
 
-## 3-Layer
+### 3-Layer
+
 ```mermaid
 graph TD
     A[Input Layer<br>30 features] --> B[Dense 64 + ReLU]
@@ -638,10 +722,9 @@ graph TD
 
 The dropout worked well for us so let's keep that to prevent overfitting. I've also kept the learning rate constant at 0.0001.
 
-![](results/deep_learning/mlp_v2_without_pos_weights_loss_curves.png)
+![MLP v2 loss curves: training loss declines smoothly while validation loss spikes in the first 12 epochs.](results/deep_learning/mlp_v2_without_pos_weights_loss_curves.png)
 
 This gives us an average precision score of **0.8712** which is a *slight* regression over our 2-layer, but not by much. The validation loss looks noisier now, so let's increase the dropout rate to fix overfitting.
-
 
 ```mermaid
 graph TD
@@ -654,7 +737,7 @@ graph TD
 
 This helps in overfitting (as the validation noise seems less noisy), but it decreases average precision score slightly to **0.8676**.
 
-![](results/deep_learning/mlp_v2_1_without_pos_weights_loss_curves.png)
+![MLP v2.1 loss curves: training loss declines smoothly, with smaller validation spikes.](results/deep_learning/mlp_v2_1_without_pos_weights_loss_curves.png)
 
 I fear the dropout was too aggressive so let's not do that. However I am worried about overfitting because we haven't accounted for class imbalance at all. Let's add a blunted imbalance penalty: the square-root of the positive/negative ratio.
 
@@ -662,31 +745,34 @@ I fear the dropout was too aggressive so let's not do that. However I am worried
 criterion_v2_2 = nn.BCEWithLogitsLoss(pos_weight=torch.sqrt(pos_weight))
 ```
 
-![](results/deep_learning/mlp_v2_2_with_sqrt_pos_weights_loss_curves.png)
+![MLP v2.2 loss curves: both decline, with validation spikes near epochs 4 and 22.](results/deep_learning/mlp_v2_2_with_sqrt_pos_weights_loss_curves.png)
 
 These curves look better but the average precision score fell to **0.8334**.
 
 Let's try setting the `pos_weight` to be a tenth of the square root. This works out to $\approx$ 2.40.
 
-![](results/deep_learning/mlp_v2_3_with_one_tenth_sqrt_pos_weights_loss_curves.png)
+![MLP v2.3 loss curves: both decline, with validation spikes near epochs 5 and 9.](results/deep_learning/mlp_v2_3_with_one_tenth_sqrt_pos_weights_loss_curves.png)
 
 The validation curve looks better and the score has improved to **0.8679**, but not enough to beat `MLP_v1.2`.
 
 Our best model from this exercise seems to be `MLP_v1.2`.
-## Results
+
+### Results
+
 Let's compare the APS across experiments. We see that the best model is `MLP_v1.2`.
 
-![](results/deep_learning/deep_learning_model_comparison_on_validation_set.png)
+![Bar chart of validation APS for ten MLP variants: v1.2 is highest at 0.8845 and v0 lowest at 0.0169.](results/deep_learning/deep_learning_model_comparison_on_validation_set.png)
 
-Here's how MLP stacks up against our baseline ML models. You can see that it comes close to tree-based models, but cannot beat it.
+Here's how MLP stacks up against our baseline ML models. You can see that it edges out random forest, but cannot beat XGBoost.
 
-![](results/deep_learning/model_comparison_on_validation_set.png)
+![Validation APS: V14 0.6627, logistic regression 0.7648, random forest 0.8680, XGBoost 0.9112, MLP v1.2 0.8845.](results/deep_learning/model_comparison_on_validation_set.png)
 
-And finally, here's the test set evaluation.
+And finally, here's the test set evaluation, where both tree-based models come out ahead.
 
-![](results/deep_learning/model_comparison_on_test_set.png)
-## Summary
+![Test APS: V14 0.5667, logistic regression 0.6681, random forest 0.8637, XGBoost 0.8567, MLP v1.2 0.8409.](results/deep_learning/model_comparison_on_test_set.png)
 
-We've reached diminishing returns in our deep learning implementation here. Despite adding depth, width and regularization, we cannot seem to beat tree-based models. Tree-based models are dominant on tabular data. XGBoost remains the benchmark to beat, when we start implementing LLMs next.
+### Summary
+
+We've reached diminishing returns in our deep learning implementation here. Despite adding depth, width and regularization, we cannot seem to beat tree-based models. Tree-based models are dominant on tabular data. XGBoost scored highest on the validation set (0.911 vs 0.868 for random forest), but random forest came out slightly ahead on the test set (0.864 vs 0.857), so both remain the benchmarks to beat when we start implementing LLMs next.
 
 [^1]: MLG says we should prefer AUPRC over AUROC because of the class imbalance, however McDermott et. al. [argue](https://arxiv.org/abs/2401.06091) that this widely-held assumption may not actually be true. Nevertheless, we take MLG's recommendation.
