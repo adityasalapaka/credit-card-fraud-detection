@@ -16,7 +16,7 @@ Start with the full write-up: [credit-card-fraud-detection.md](credit-card-fraud
 | Logistic Regression |0.6681  |
 | Random Forest |0.8637|
 | XGBoost |0.8567|
-| MLP | 0.8409 |
+| MLP | 0.8248 |
 
 ![](results/deep_learning/precision_recall_curve___test_set___v14_vs_classic_ml_baselines_vs_deep_learning.png)
 ![](results/deep_learning/model_comparison_on_test_set.png)

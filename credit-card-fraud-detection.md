@@ -650,7 +650,7 @@ plot_loss_curves(
 )
 ```
 
-![MLP v0 loss curves: training loss rises from about 1.2 to 3.5 and validation loss swings widely.](results/deep_learning/mlp_v0_pos_weights_loss_curves.png)
+![MLP v0 loss curves: training loss climbs from about 1.2 to 3.4 before easing off, and validation loss swings widely.](results/deep_learning/mlp_v0_pos_weights_loss_curves.png)
 
 The loss should decline indicating that the model is learning, but it stays constant. The model is not learning at all. Given that our simple NN is just a slight advancement over logistic regression, we'd expect performance similar to logistic regression.
 
@@ -662,13 +662,13 @@ criterion = nn.BCEWithLogitsLoss(pos_weight=None)
 
 ![MLP v0.1 loss curves: training loss falls and settles near 0.0035, with noisy validation loss around it.](results/deep_learning/mlp_v0_1_without_pos_weights_loss_curves.png)
 
-That's much better! The loss has declined and settled over 50 epochs. This model generated an average precision score of **0.8347** which is better than the model which accounted for class imbalance and logistic regression, but worse than random forest This goes against expectations (that accounting for class weights performs works) but here's some theories:
+That's much better! The loss has declined and settled over 50 epochs. This model generated an average precision score of **0.8413** which is better than the model which accounted for class imbalance and logistic regression, but worse than random forest This goes against expectations (that accounting for class weights performs works) but here's some theories:
 
 - The model is learning "easy" frauds.
 - Our neural net is too small and is easily destabilized by penalizing class imbalance
 - We're optimizing for binary cross-entropy but evaluating in area under the precision-recall curve. PRC ignores accuracy and does not account for true negatives, so even if our model gets a few "easy" frauds right, it'll get a high score.
 
-Regardless, we have a nice NN baseline now. We'll continue building on top of this and try to beat 0.8347.
+Regardless, we have a nice NN baseline now. We'll continue building on top of this and try to beat 0.8413.
 
 ### 2-Layer
 
@@ -681,15 +681,15 @@ graph TD
     C --> D[Dense 1]
 ```
 
-The loss curves are unexpected! It seems like while training loss is decreasing, validation loss is *increasing*. This hints at our model overfitting on the training data so it performs poorly on the validation set.
+The loss curves are unexpected! It seems like while training loss is decreasing, validation loss starts *increasing* in the second half. This hints at our model overfitting on the training data so it performs poorly on the validation set.
 
-![MLP v1 loss curves: training loss settles near 0.004 while validation loss spikes and ends near 0.009.](results/deep_learning/mlp_v1_without_pos_weights_loss_curves.png)
+![MLP v1 loss curves: training loss settles near 0.004 while validation loss spikes repeatedly after epoch 30, up to about 0.008.](results/deep_learning/mlp_v1_without_pos_weights_loss_curves.png)
 
 Let's start tuning this. Maybe the model is learning too fast, so let's decrease the learning rate from 0.001 to 0.0001.
 
 ![MLP v1.1 loss curves: both losses flatten quickly, with small validation bumps.](results/deep_learning/mlp_v1_1_without_pos_weights_loss_curves.png)
 
-That does look much better! The validation loss is generally declining (at least it's not increasing) but it's still a bit noisy. Let's tune this further to fix the overfitting. I'll add some regularization by introducing a dropout layer.
+That does look much better! The validation loss is generally declining (at least it's not increasing) but it's still a bit noisy. The average precision score jumps to **0.8826**. Let's tune this further to fix the overfitting. I'll add some regularization by introducing a dropout layer.
 
 #### Regularization with dropout
 
@@ -705,9 +705,9 @@ Training this model gives us a better looking curve.
 
 ![MLP v1.2 loss curves: both losses flatten quickly and stay smooth.](results/deep_learning/mlp_v1_2_without_pos_weights_loss_curves.png)
 
-The validation loss looks less noisy here, meaning we're doing better on overfitting. This model generates an average precision score of **0.8845** which improves on our baseline MLP.
+The validation loss looks less noisy here, meaning we're doing better on overfitting. This model generates an average precision score of **0.8807**, which improves on our baseline MLP and is about level with the version without dropout.
 
-We're pretty close to XGBoost's score of 0.9112 (a gap of 0.02). We've tried deepening the model, let's also try widening it.
+We're pretty close to XGBoost's score of 0.9112 (a gap of 0.03). We've tried deepening the model, let's also try widening it.
 
 ### 3-Layer
 
@@ -722,9 +722,9 @@ graph TD
 
 The dropout worked well for us so let's keep that to prevent overfitting. I've also kept the learning rate constant at 0.0001.
 
-![MLP v2 loss curves: training loss declines smoothly while validation loss spikes in the first 12 epochs.](results/deep_learning/mlp_v2_without_pos_weights_loss_curves.png)
+![MLP v2 loss curves: training loss declines smoothly while validation loss spikes near epochs 5 and 9.](results/deep_learning/mlp_v2_without_pos_weights_loss_curves.png)
 
-This gives us an average precision score of **0.8712** which is a *slight* regression over our 2-layer, but not by much. The validation loss looks noisier now, so let's increase the dropout rate to fix overfitting.
+This gives us an average precision score of **0.8722** which is a *slight* regression over our 2-layer, but not by much. The validation loss looks noisier now, so let's increase the dropout rate to fix overfitting.
 
 ```mermaid
 graph TD
@@ -735,9 +735,9 @@ graph TD
     E --> F[Dense 1]
 ```
 
-This helps in overfitting (as the validation noise seems less noisy), but it decreases average precision score slightly to **0.8676**.
+This doesn't help: the validation loss still spikes early on, and the average precision score drops slightly to **0.8622**.
 
-![MLP v2.1 loss curves: training loss declines smoothly, with smaller validation spikes.](results/deep_learning/mlp_v2_1_without_pos_weights_loss_curves.png)
+![MLP v2.1 loss curves: training loss declines smoothly, with larger validation spikes near epochs 5 and 9.](results/deep_learning/mlp_v2_1_without_pos_weights_loss_curves.png)
 
 I fear the dropout was too aggressive so let's not do that. However I am worried about overfitting because we haven't accounted for class imbalance at all. Let's add a blunted imbalance penalty: the square-root of the positive/negative ratio.
 
@@ -745,31 +745,31 @@ I fear the dropout was too aggressive so let's not do that. However I am worried
 criterion_v2_2 = nn.BCEWithLogitsLoss(pos_weight=torch.sqrt(pos_weight))
 ```
 
-![MLP v2.2 loss curves: both decline, with validation spikes near epochs 4 and 22.](results/deep_learning/mlp_v2_2_with_sqrt_pos_weights_loss_curves.png)
+![MLP v2.2 loss curves: both decline, with large validation spikes near epochs 5 and 22.](results/deep_learning/mlp_v2_2_with_sqrt_pos_weights_loss_curves.png)
 
-These curves look better but the average precision score fell to **0.8334**.
+The validation loss spikes even more, and the average precision score fell to **0.8158**.
 
 Let's try setting the `pos_weight` to be a tenth of the square root. This works out to $\approx$ 2.40.
 
 ![MLP v2.3 loss curves: both decline, with validation spikes near epochs 5 and 9.](results/deep_learning/mlp_v2_3_with_one_tenth_sqrt_pos_weights_loss_curves.png)
 
-The validation curve looks better and the score has improved to **0.8679**, but not enough to beat `MLP_v1.2`.
+The validation curve looks better and the score has improved to **0.8776**, but not enough to beat the 2-layer models.
 
-Our best model from this exercise seems to be `MLP_v1.2`.
+Our best models from this exercise are `MLP_v1.1` and `MLP_v1.2`, which are practically tied.
 
 ### Results
 
-Let's compare the APS across experiments. We see that the best model is `MLP_v1.2`.
+Let's compare the APS across experiments. `MLP_v1.1` (0.8826) and `MLP_v1.2` (0.8807) are practically tied for the best. Retraining the same model can move its score by more than that gap. `MLP_v1.2` came out ahead in an earlier run (0.8845), so I'll keep it as the one to compare.
 
-![Bar chart of validation APS for ten MLP variants: v1.2 is highest at 0.8845 and v0 lowest at 0.0169.](results/deep_learning/deep_learning_model_comparison_on_validation_set.png)
+![Bar chart of validation APS for ten MLP variants: v1.1 is highest at 0.8826, v1.2 is next at 0.8807 and v0 is lowest at 0.0330.](results/deep_learning/deep_learning_model_comparison_on_validation_set.png)
 
 Here's how MLP stacks up against our baseline ML models. You can see that it edges out random forest, but cannot beat XGBoost.
 
-![Validation APS: V14 0.6627, logistic regression 0.7648, random forest 0.8680, XGBoost 0.9112, MLP v1.2 0.8845.](results/deep_learning/model_comparison_on_validation_set.png)
+![Validation APS: V14 0.6627, logistic regression 0.7648, random forest 0.8680, XGBoost 0.9112, MLP v1.2 0.8807.](results/deep_learning/model_comparison_on_validation_set.png)
 
 And finally, here's the test set evaluation, where both tree-based models come out ahead.
 
-![Test APS: V14 0.5667, logistic regression 0.6681, random forest 0.8637, XGBoost 0.8567, MLP v1.2 0.8409.](results/deep_learning/model_comparison_on_test_set.png)
+![Test APS: V14 0.5667, logistic regression 0.6681, random forest 0.8637, XGBoost 0.8567, MLP v1.2 0.8248.](results/deep_learning/model_comparison_on_test_set.png)
 
 ### Summary
 
